@@ -14,7 +14,7 @@ class FridgeItem(BaseModel):
 class RecommendRequest(BaseModel):
     user_query: str = Field("", description="사용자 자연어 요청")
     user_fridge: List[FridgeItem] = Field(default_factory=list, description="사용자 냉장고 식재료 목록")
-    candidate_k: int = Field(20, ge=5, le=100)
+    candidate_k: int = Field(30, ge=5, le=100)
     top_n: int = Field(5, ge=1, le=20)
 
 

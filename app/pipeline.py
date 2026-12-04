@@ -361,6 +361,14 @@ def normalize_fridge(
     return {"main_map": main_map, "seas_set": seas_set, "urgent_map": urgent_map}
 
 
+DISH_ALIAS_MAP = {
+    "닭도리탕": "닭볶음탕",
+    "계란말이": "달걀말이",
+    "계란찜": "달걀찜",
+    "계란국": "달걀국",
+}
+
+
 class Stage1Retriever:
     def __init__(
         self,
@@ -384,10 +392,11 @@ class Stage1Retriever:
             parts.append(f"요리취향: {food_query}")
         if must:
             parts.append(f"필수재료: {', '.join(must)}")
-        if urgent_names and ("EXPIRY_FIRST" in parsed["intents"] or not food_query):
-            parts.append(f"임박재료: {', '.join(urgent_names)}")
-        if not food_query and fridge_names:
-            parts.append(f"보유재료: {', '.join(fridge_names)}")
+        if not food_query:
+            if urgent_names:
+                parts.append(f"임박재료: {', '.join(urgent_names)}")
+            if fridge_names:
+                parts.append(f"보유재료: {', '.join(fridge_names)}")
         return " | ".join(parts) if parts else "집밥 간단 요리"
 
     def _filter_indices(self, parsed: Dict[str, Any], strict_meta: bool = True) -> set[int]:
@@ -410,11 +419,27 @@ class Stage1Retriever:
         self,
         parsed: Dict[str, Any],
         fridge_info: Dict[str, Any],
-        target_k: int = 20,
+        target_k: int = 30,
+        top_n: int = 5,
     ) -> List[Tuple[Dict[str, Any], float]]:
         valid_indices = self._filter_indices(parsed, strict_meta=True)
-        if len(valid_indices) < 10:
+        if len(valid_indices) < 8:
             valid_indices = self._filter_indices(parsed, strict_meta=False)
+
+        fridge_main = set(fridge_info["main_map"].keys())
+        urgent_set = set(fridge_info["urgent_map"].keys())
+        must_set = set(parsed["must_include"])
+        intents = set(parsed["intents"])
+        has_food = bool(parsed["food_query"].strip())
+
+        if AuxIntent.FRIDGE_ONLY.value in intents:
+            full_match_indices = {
+                idx for idx in valid_indices
+                if self.recipes[idx]["main_names"]
+                and set(self.recipes[idx]["main_names"]).issubset(fridge_main)
+            }
+            if len(full_match_indices) >= top_n:
+                valid_indices = full_match_indices
 
         query_text = self._build_faiss_query(parsed, fridge_info)
         q_vec = self.encoder.encode(
@@ -423,119 +448,78 @@ class Stage1Retriever:
             convert_to_numpy=True,
         ).astype("float32")
 
-        search_k = min(len(self.recipes), max(target_k * 4, 150))
+        search_k = min(len(self.recipes), max(target_k * 6, 300))
         scores, indices = self.index.search(q_vec, search_k)
-
-        if parsed["must_include"]:
-            faiss_quota = int(target_k * 0.50)
-        elif parsed["food_query"].strip():
-            faiss_quota = int(target_k * 0.70)
-        else:
-            faiss_quota = int(target_k * 0.40)
-
-        selected: Dict[int, float] = {}
+        faiss_ordered: List[int] = []
         faiss_score_map: Dict[int, float] = {}
-
         for idx, sc in zip(indices[0], scores[0]):
             if idx < 0:
                 continue
-            faiss_score_map[int(idx)] = float(sc)
-            if int(idx) in valid_indices and len(selected) < faiss_quota:
-                selected[int(idx)] = float(sc)
+            i_idx = int(idx)
+            faiss_score_map[i_idx] = float(sc)
+            if i_idx in valid_indices:
+                faiss_ordered.append(i_idx)
 
-        fridge_main = set(fridge_info["main_map"].keys())
-        urgent_set = set(fridge_info["urgent_map"].keys())
-        must_set = set(parsed["must_include"])
-
-        rule_ranked = []
-        for idx in valid_indices:
-            if idx in selected:
-                continue
+        def _fridge_aux_score(idx: int) -> float:
             r = self.recipes[idx]
             r_main = set(r["main_names"])
             if not r_main:
-                continue
-            must_hit = len(r_main & must_set) / len(must_set) if must_set else 0.0
-            urgent_hit = len(r_main & urgent_set) / len(urgent_set) if urgent_set else 0.0
-            fridge_hit = len(r_main & fridge_main) / len(r_main)
-            quick_score = 3.0 * must_hit + 2.0 * urgent_hit + 1.5 * fridge_hit
-            rule_ranked.append((quick_score, idx))
+                return 0.0
+            f_hit = len(r_main & fridge_main) / len(r_main)
+            u_hit = len(r_main & urgent_set) / len(urgent_set) if urgent_set else 0.0
+            t_sc = max(0.0, 1.0 - max(0, r["cooking_time_min"] - 10) / 50.0)
+            e_sc = {"아무나": 1.0, "초급": 0.7, "중급": 0.35, "고급": 0.0}.get(r["difficulty"], 0.5)
+            score = 2.5 * f_hit + 1.5 * u_hit
+            if AuxIntent.EXPIRY_FIRST.value in intents:
+                score += 2.0 * u_hit
+            if AuxIntent.QUICK_COOK.value in intents:
+                score += 2.0 * t_sc
+            if AuxIntent.EASY_COOK.value in intents:
+                score += 2.0 * e_sc
+            return score
 
-        rule_ranked.sort(key=lambda x: x[0], reverse=True)
-        for _, idx in rule_ranked:
-            if len(selected) >= target_k:
-                break
-            selected[idx] = faiss_score_map.get(idx, 0.0)
+        selected: Dict[int, float] = {}
+
+        if must_set:
+            exact_must = [
+                idx for idx in valid_indices
+                if must_set.issubset(set(self.recipes[idx]["main_names"]))
+            ]
+            partial_must = [
+                idx for idx in valid_indices
+                if idx not in exact_must and (set(self.recipes[idx]["main_names"]) & must_set)
+            ]
+            sort_key = (
+                (lambda i: (faiss_score_map.get(i, 0.0), _fridge_aux_score(i)))
+                if has_food
+                else (lambda i: (_fridge_aux_score(i), faiss_score_map.get(i, 0.0)))
+            )
+            exact_must.sort(key=sort_key, reverse=True)
+            partial_must.sort(key=sort_key, reverse=True)
+
+            for idx in exact_must + partial_must:
+                if len(selected) >= target_k:
+                    break
+                selected[idx] = faiss_score_map.get(idx, 0.0)
+
+        elif has_food:
+            for idx in faiss_ordered:
+                if len(selected) >= target_k:
+                    break
+                selected[idx] = faiss_score_map.get(idx, 0.0)
+
+        if len(selected) < target_k:
+            remaining = [idx for idx in valid_indices if idx not in selected]
+            remaining.sort(
+                key=lambda i: (_fridge_aux_score(i), faiss_score_map.get(i, 0.0)),
+                reverse=True,
+            )
+            for idx in remaining:
+                if len(selected) >= target_k:
+                    break
+                selected[idx] = faiss_score_map.get(idx, 0.0)
 
         return [(self.recipes[idx], sc) for idx, sc in selected.items()]
-
-
-def compute_priority_weights(
-    food_query: str,
-    intents: List[str],
-    must_include: List[str],
-) -> Tuple[str, Dict[str, float]]:
-    has_food = bool(food_query.strip())
-    has_must = bool(must_include)
-    intent_set = set(intents)
-
-    if AuxIntent.FRIDGE_ONLY.value in intent_set:
-        mode = "FRIDGE_ONLY"
-        w = {
-            "rerank": 0.20 if has_food else 0.00,
-            "main": 0.50 if has_food else 0.60,
-            "seas": 0.12 if has_food else 0.15,
-            "exp": 0.10 if has_food else 0.15,
-            "time": 0.04 if has_food else 0.05,
-            "easy": 0.04 if has_food else 0.05,
-            "must": 0.20 if has_must else 0.00,
-        }
-    elif not has_food:
-        mode = "AUX_OR_FRIDGE_ONLY"
-        w = {
-            "rerank": 0.00,
-            "main": 0.40,
-            "seas": 0.15,
-            "exp": 0.20,
-            "time": 0.15,
-            "easy": 0.10,
-            "must": 0.45 if has_must else 0.00,
-        }
-    elif has_must:
-        mode = "MUST_INCLUDE_PRIORITY"
-        w = {
-            "rerank": 0.32,
-            "main": 0.26,
-            "seas": 0.05,
-            "exp": 0.07,
-            "time": 0.03,
-            "easy": 0.02,
-            "must": 0.40,
-        }
-    else:
-        mode = "FOOD_QUERY_PRIORITY"
-        w = {
-            "rerank": 0.42,
-            "main": 0.28,
-            "seas": 0.08,
-            "exp": 0.12,
-            "time": 0.05,
-            "easy": 0.05,
-            "must": 0.00,
-        }
-
-    boosts = {
-        AuxIntent.EXPIRY_FIRST.value: {"exp": 0.50},
-        AuxIntent.QUICK_COOK.value: {"time": 0.50},
-        AuxIntent.EASY_COOK.value: {"easy": 0.45},
-    }
-    for it in intent_set:
-        for axis, val in boosts.get(it, {}).items():
-            w[axis] += val
-
-    total = sum(w.values())
-    norm = {k: round(v / total, 4) for k, v in w.items()}
-    return mode, norm
 
 
 def _calc_expiry_urgency(days: int) -> float:
@@ -601,36 +585,41 @@ def build_explanation(
         badges.append("제외 재료 반영")
 
     food_query = parsed["food_query"].strip()
-    if food_query and scores["rerank"] >= 0.45 and weights["rerank"] > 0:
-        clauses.append((weights["rerank"] * scores["rerank"], f"요청하신 '{food_query}' 취향과 잘 어울리며"))
+    if food_query and scores["rerank"] >= 0.30:
+        clauses.append((0.50 + 0.35 * scores["rerank"], f"요청하신 '{food_query}' 취향과 잘 어울리며"))
 
     must_hits = [m for m in parsed["must_include"] if m in matched_main]
     if must_hits:
         must_str = josa(", ".join(must_hits[:2]), ("이", "가"))
-        clauses.append((weights["must"] * scores["must"] + 0.04, f"선택하신 {must_str} 주재료로 들어가며"))
+        clauses.append((0.48 + 0.30 * scores["must"], f"선택하신 {must_str} 주재료로 들어가며"))
 
     if urgent_hits and scores["exp"] > 0:
         u_str = ", ".join(f"{n}({_format_dday(d)})" for n, d in sorted(urgent_hits, key=lambda x: x[1])[:2])
-        clauses.append((weights["exp"] * scores["exp"] + 0.03, f"유통기한이 임박한 {josa(u_str, ('을', '를'))} 바로 소진할 수 있고"))
+        exp_boost = 0.25 if AuxIntent.EXPIRY_FIRST.value in parsed["intents"] else 0.0
+        clauses.append((exp_boost + 0.35 * scores["exp"], f"유통기한이 임박한 {josa(u_str, ('을', '를'))} 바로 소진할 수 있고"))
 
     total_main = len(matched_main) + len(missing_main)
     if total_main > 0 and scores["main"] > 0:
+        fridge_boost = 0.25 if AuxIntent.FRIDGE_ONLY.value in parsed["intents"] else 0.0
         if not missing_main:
-            clauses.append((weights["main"] * scores["main"], "추가 장보기 없이 냉장고 재료만으로 만들 수 있으며"))
+            clauses.append((fridge_boost + 0.32 * scores["main"], "추가 장보기 없이 냉장고 재료만으로 만들 수 있으며"))
         else:
             clauses.append((
-                weights["main"] * scores["main"],
+                fridge_boost + 0.28 * scores["main"],
                 f"냉장고의 {', '.join(matched_main[:3])} 등을 보유하고 있으며",
             ))
 
-    te_contrib = weights["time"] * scores["time"] + weights["easy"] * scores["easy"]
-    if te_contrib > 0.08:
+    te_score = 0.5 * scores["time"] + 0.5 * scores["easy"]
+    te_boost = 0.22 if (
+        AuxIntent.QUICK_COOK.value in parsed["intents"] or AuxIntent.EASY_COOK.value in parsed["intents"]
+    ) else 0.0
+    if (te_boost + 0.20 * te_score) > 0.16:
         if 0 < cook_time <= 20 and diff in ("아무나", "초급"):
-            clauses.append((te_contrib, f"{cook_time}분 만에 만드는 {diff} 난이도 요리이며"))
+            clauses.append((te_boost + 0.20 * te_score, f"{cook_time}분 만에 만드는 {diff} 난이도 요리이며"))
         elif 0 < cook_time <= 20:
-            clauses.append((te_contrib, f"{cook_time}분 이내로 빠르게 조리할 수 있으며"))
+            clauses.append((te_boost + 0.20 * te_score, f"{cook_time}분 이내로 빠르게 조리할 수 있으며"))
         elif diff == "아무나":
-            clauses.append((te_contrib, "조리 과정이 간단한 레시피이며"))
+            clauses.append((te_boost + 0.20 * te_score, "조리 과정이 간단한 레시피이며"))
 
     clauses.sort(key=lambda x: x[0], reverse=True)
     top_clauses = [c for _, c in clauses[:2]]
@@ -642,7 +631,7 @@ def build_explanation(
     else:
         reason = f"{top_clauses[0]} {_end_sentence(top_clauses[1])}"
 
-    if missing_main and len(missing_main) <= 2 and parsed["food_query"].strip():
+    if missing_main and len(missing_main) <= 2 and food_query:
         reason += f" ({', '.join(missing_main)}만 추가하면 바로 만들 수 있어요.)"
 
     return badges[:3], reason
@@ -683,12 +672,14 @@ class Stage2CrossEncoderReranker:
         if not candidates:
             return {"priority_mode": "EMPTY", "weights": {}, "top_recipe_ids": [], "recommendations": []}
 
-        priority_mode, weights = compute_priority_weights(
-            parsed["food_query"], parsed["intents"], parsed["must_include"]
-        )
+        food_query = parsed["food_query"].strip()
+        has_food = bool(food_query)
+        must_set = set(parsed["must_include"])
+        intents = set(parsed["intents"])
+        is_fridge_only = AuxIntent.FRIDGE_ONLY.value in intents
 
-        if weights["rerank"] > 0:
-            ce_query_parts = [parsed["food_query"].strip()]
+        if has_food:
+            ce_query_parts = [food_query]
             if parsed["must_include"]:
                 ce_query_parts.append(f"필수재료: {', '.join(parsed['must_include'])}")
             ce_query = " | ".join(ce_query_parts)
@@ -696,17 +687,22 @@ class Stage2CrossEncoderReranker:
         else:
             rerank_scores = [0.0] * len(candidates)
 
+        faiss_vals = [sc for _, sc in candidates if sc > 0]
+        f_min = min(faiss_vals) if faiss_vals else 0.0
+        f_max = max(faiss_vals) if faiss_vals else 1.0
+        f_span = max(f_max - f_min, 1e-6)
+
         main_map = fridge_info["main_map"]
         seas_set = fridge_info["seas_set"]
         urgent_map = fridge_info["urgent_map"]
         urgent_urgency = {k: _calc_expiry_urgency(d) for k, d in urgent_map.items()}
-        must_set = set(parsed["must_include"])
-        is_fridge_only = AuxIntent.FRIDGE_ONLY.value in parsed["intents"]
 
-        scored_items = []
+        raw_items = []
         for (recipe, faiss_sc), ce_sc in zip(candidates, rerank_scores):
             matched_main, missing_main = [], []
             fulfill_sum = 0.0
+            fulfill_by_name: Dict[str, float] = {}
+
             for item in recipe["main_items"]:
                 name = item["name"]
                 if name in main_map:
@@ -714,14 +710,18 @@ class Stage2CrossEncoderReranker:
                     have = main_map[name]
                     req_q, have_q = item.get("quantity"), have.get("quantity")
                     if req_q and have_q and item.get("unit") == have.get("unit"):
-                        fulfill_sum += min(1.0, float(have_q) / float(req_q))
+                        ratio = min(1.0, float(have_q) / float(req_q))
                     else:
-                        fulfill_sum += 1.0
+                        ratio = 1.0
+                    fulfill_sum += ratio
+                    fulfill_by_name[name] = ratio
                 else:
                     missing_main.append(name)
 
             total_main = len(recipe["main_items"])
-            s_main = (fulfill_sum / total_main) if total_main > 0 else 0.0
+            base_main = (fulfill_sum / total_main) if total_main > 0 else 0.0
+            multi_bonus = 0.08 if (len(matched_main) >= 3 and base_main >= 0.80) else 0.0
+            s_main = min(1.0, base_main + multi_bonus)
 
             seas_names = recipe["seas_names"]
             s_seas = (
@@ -731,7 +731,8 @@ class Stage2CrossEncoderReranker:
 
             urgent_hits = [(n, urgent_map[n]) for n in matched_main if n in urgent_map]
             if urgent_hits and urgent_urgency:
-                s_exp = 0.6 * max(urgent_urgency[n] for n, _ in urgent_hits) + 0.4 * (len(urgent_hits) / len(urgent_urgency))
+                weighted_urg = [urgent_urgency[n] * fulfill_by_name.get(n, 1.0) for n, _ in urgent_hits]
+                s_exp = 0.6 * max(weighted_urg) + 0.4 * (sum(weighted_urg) / len(urgent_urgency))
             else:
                 s_exp = 0.0
 
@@ -749,60 +750,111 @@ class Stage2CrossEncoderReranker:
             else:
                 s_must = 0.0
 
-            scores = {
-                "rerank": round(float(ce_sc), 4),
-                "faiss": round(float(faiss_sc), 4),
-                "main": round(s_main, 4),
-                "seas": round(s_seas, 4),
-                "exp": round(s_exp, 4),
-                "time": round(s_time, 4),
-                "easy": round(s_easy, 4),
-                "must": round(s_must, 4),
-            }
+            s_faiss_norm = (0.2 + 0.8 * ((faiss_sc - f_min) / f_span)) if faiss_sc > 0 else 0.0
+            s_semantic = (0.65 * float(ce_sc) + 0.35 * s_faiss_norm) if has_food else 0.0
 
-            final_score = (
-                weights["rerank"] * scores["rerank"]
-                + weights["main"] * scores["main"]
-                + weights["seas"] * scores["seas"]
-                + weights["exp"] * scores["exp"]
-                + weights["time"] * scores["time"]
-                + weights["easy"] * scores["easy"]
-                + weights["must"] * scores["must"]
-            )
-            if is_fridge_only and missing_main:
-                final_score -= 0.15 * len(missing_main)
-
-            scored_items.append({
+            raw_items.append({
                 "recipe": recipe,
-                "final_score": final_score,
                 "all_must_matched": all_must_matched,
-                "scores": scores,
                 "matched_main": matched_main,
                 "missing_main": missing_main,
                 "urgent_hits": urgent_hits,
+                "scores": {
+                    "rerank": round(s_semantic, 4),
+                    "ce_raw": round(float(ce_sc), 4),
+                    "faiss": round(float(faiss_sc), 4),
+                    "main": round(s_main, 4),
+                    "seas": round(s_seas, 4),
+                    "exp": round(s_exp, 4),
+                    "time": round(s_time, 4),
+                    "easy": round(s_easy, 4),
+                    "must": round(s_must, 4),
+                },
             })
 
-        if must_set:
-            exact_must_pool = [x for x in scored_items if x["all_must_matched"]]
-            if len(exact_must_pool) >= top_n:
-                scored_items = exact_must_pool
-            else:
-                for x in scored_items:
-                    if not x["all_must_matched"]:
-                        x["final_score"] -= 0.30 * (1.0 - x["scores"]["must"])
+        pool = raw_items
+        if is_fridge_only:
+            zero_missing = [x for x in pool if len(x["missing_main"]) == 0]
+            if len(zero_missing) >= top_n:
+                pool = zero_missing
 
-        scored_items.sort(key=lambda x: x["final_score"], reverse=True)
+        if must_set:
+            exact_must = [x for x in pool if x["all_must_matched"]]
+            if len(exact_must) >= top_n:
+                pool = exact_must
+
+        has_explicit_intent = bool(
+            has_food
+            or must_set
+            or (intents & {
+                AuxIntent.EXPIRY_FIRST.value,
+                AuxIntent.QUICK_COOK.value,
+                AuxIntent.EASY_COOK.value,
+                AuxIntent.FRIDGE_ONLY.value,
+            })
+        )
+        intent_alpha = 0.62 if has_explicit_intent else 0.0
+
+        for x in pool:
+            sc = x["scores"]
+            intent_terms: List[Tuple[float, float]] = []
+            if has_food:
+                intent_terms.append((1.0, sc["rerank"]))
+            if must_set:
+                intent_terms.append((1.0, sc["must"]))
+            if AuxIntent.FRIDGE_ONLY.value in intents:
+                intent_terms.append((1.0, sc["main"]))
+            if AuxIntent.EXPIRY_FIRST.value in intents:
+                intent_terms.append((0.80, sc["exp"]))
+            if AuxIntent.QUICK_COOK.value in intents:
+                intent_terms.append((0.80, sc["time"]))
+            if AuxIntent.EASY_COOK.value in intents:
+                intent_terms.append((0.75, sc["easy"]))
+
+            intent_score = (
+                sum(w * v for w, v in intent_terms) / sum(w for w, _ in intent_terms)
+                if intent_terms else 0.0
+            )
+            fridge_score = (
+                0.55 * sc["main"]
+                + 0.25 * sc["exp"]
+                + 0.08 * sc["seas"]
+                + 0.06 * sc["time"]
+                + 0.06 * sc["easy"]
+            )
+            if len(x["matched_main"]) == 0:
+                fridge_score *= 0.2
+
+            final_score = intent_alpha * intent_score + (1.0 - intent_alpha) * fridge_score
+
+            if is_fridge_only and x["missing_main"]:
+                final_score -= 0.35 * len(x["missing_main"])
+            if must_set and not x["all_must_matched"]:
+                final_score -= 0.40 * (1.0 - sc["must"])
+
+            sc["intent"] = round(intent_score, 4)
+            sc["fridge"] = round(fridge_score, 4)
+            x["final_score"] = final_score
+
+        pool.sort(key=lambda x: x["final_score"], reverse=True)
 
         top_items, seen_dishes = [], set()
-        for item in scored_items:
-            dish = item["recipe"]["canonical_dish"]
-            if dish and dish in seen_dishes:
+        for item in pool:
+            raw_dish = item["recipe"]["canonical_dish"].strip()
+            norm_dish = DISH_ALIAS_MAP.get(raw_dish, raw_dish)
+            if norm_dish and norm_dish in seen_dishes:
                 continue
-            if dish:
-                seen_dishes.add(dish)
+            if norm_dish:
+                seen_dishes.add(norm_dish)
             top_items.append(item)
             if len(top_items) >= top_n:
                 break
+
+        priority_mode = "INTENT_FIRST_62_FRIDGE_38" if has_explicit_intent else "FRIDGE_UTILIZATION_100"
+        weights_summary = {
+            "intent_tier": intent_alpha,
+            "fridge_tier": round(1.0 - intent_alpha, 2),
+        }
 
         recommendations = []
         for item in top_items:
@@ -812,7 +864,7 @@ class Stage2CrossEncoderReranker:
                 missing_main=item["missing_main"],
                 urgent_hits=item["urgent_hits"],
                 scores=item["scores"],
-                weights=weights,
+                weights=weights_summary,
                 parsed=parsed,
             )
             recommendations.append({
@@ -830,7 +882,7 @@ class Stage2CrossEncoderReranker:
 
         return {
             "priority_mode": priority_mode,
-            "weights": weights,
+            "weights": weights_summary,
             "top_recipe_ids": [r["recipe_id"] for r in recommendations],
             "recommendations": recommendations,
         }
@@ -872,7 +924,7 @@ class RecipeRecommendationPipeline:
         self,
         user_query: str,
         user_fridge: List[Dict[str, Any]],
-        candidate_k: int = 20,
+        candidate_k: int = 30,
         top_n: int = 5,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
@@ -885,7 +937,9 @@ class RecipeRecommendationPipeline:
         )
         t1 = time.perf_counter()
 
-        candidates = self.retriever.retrieve(parsed, fridge_info, target_k=candidate_k)
+        candidates = self.retriever.retrieve(
+            parsed, fridge_info, target_k=candidate_k, top_n=top_n
+        )
         t2 = time.perf_counter()
 
         result = self.reranker.rerank(candidates, parsed, fridge_info, top_n=top_n)
