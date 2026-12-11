@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -39,3 +39,34 @@ class RecommendResponse(BaseModel):
     parsed_query: Dict[str, Any]
     candidate_count: int
     timing_ms: Dict[str, float]
+
+class RecipeParseUrlRequest(BaseModel):
+    url: str = Field(..., description="레시피 웹페이지 또는 유튜브 링크")
+
+
+class ParsedIngredientItem(BaseModel):
+    raw_name: str = Field(..., description="원문 식재료명")
+    normalized_name: Optional[str] = Field(None, description="180종 마스터 표준명 (매핑 불가 시 null)")
+    amount_text: str = Field("", description="원문 계량 표기 (수정 폼 표시용, 예: 1/2개, 2큰술)")
+    quantity: Optional[float] = Field(None, description="표준 단위 환산 수량")
+    unit: Optional[str] = Field(None, description="표준 단위 (g, ml, 개 등)")
+    is_seasoning: bool = Field(False, description="양념/조미료 여부")
+
+
+class ParsedRecipeData(BaseModel):
+    title: str
+    canonical_dish: str = ""
+    servings: Optional[str] = None
+    cooking_time_min: Optional[int] = None
+    difficulty: Optional[str] = None
+    ingredients: List[ParsedIngredientItem] = Field(default_factory=list)
+    steps: List[str] = Field(default_factory=list)
+
+
+class RecipeParseResponse(BaseModel):
+    status: Literal["PARSED", "NOT_A_RECIPE", "LINK_ONLY"]
+    source_type: Literal["URL", "IMAGE"]
+    source_url: Optional[str] = None
+    thumbnail_url: Optional[str] = None
+    message: str
+    recipe: Optional[ParsedRecipeData] = None
